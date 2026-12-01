@@ -702,3 +702,73 @@ class LinearBatchTests(unittest.TestCase):
         self.assertEqual(sent, [["T-1", "T-404"], ["T-1"], ["T-404"]])
         self.assertEqual(got[0].state["identifier"], "T-1")
         self.assertIsInstance(got[1], linear.SourceError)
+
+
+class ProdTests(unittest.TestCase):
+    """prod/<event> through a fake prod console: a script that answers what $FAKE_PROD_ANSWER holds."""
+
+    def setUp(self):
+        import tempfile
+        from agent_events.sources import prod
+        self.prod = prod
+        self.dir = tempfile.mkdtemp()
+        self.answer = os.path.join(self.dir, "answer.json")
+        self.seen_input = os.path.join(self.dir, "input.rb")
+        fake = os.path.join(self.dir, "prod-console")
+        with open(fake, "w") as f:
+            f.write(f"#!/bin/sh\ncat > {self.seen_input}\necho \"$@\" > {self.seen_input}.args\n"
+                    f"[ -n \"$FAKE_EXIT\" ] && {{ echo 'BLOCKED: renew' >&2; exit $FAKE_EXIT; }}\ncat {self.answer}\n")
+        os.chmod(fake, 0o755)
+        env = mock.patch.dict(os.environ, {prod.CONSOLE_ENV: fake})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def say(self, value):
+        import json
+        with open(self.answer, "w") as f:
+            json.dump(value, f)
+
+    def row(self, key, at, **kw):
+        return dict(key=key, at=at, summary=f"server {key} created", org=7, **kw)
+
+    def test_topic(self):
+        source, parts = parse("prod/Cloud-Servers")
+        self.assertEqual((source.type, parts), ("prod", ["cloud-servers"]))
+        self.assertRaises(TopicError, parse, "prod/no-such-event")
+        self.assertRaises(TopicError, parse, "prod/cloud-servers/extra")
+
+    def test_new_rows_fire_once_in_order(self):
+        source, parts = parse("prod/cloud-servers")
+        self.say({"cloud-servers": [self.row("a", "2026-12-01T10:00:00Z")]})
+        first = source.poll(parts, None)
+        self.assertEqual(first.events, [])
+        self.say({"cloud-servers": [self.row("c", "2026-12-01T12:00:00Z", first=True),
+                                    self.row("a", "2026-12-01T10:00:00Z"), self.row("b", "2026-12-01T11:00:00Z")]})
+        second = source.poll(parts, first.state)
+        self.assertEqual([(e.kind, e.data["key"]) for e in second.events], [("cloud-servers", "b"), ("cloud-servers", "c")])
+        self.assertEqual(second.events[1].topic, "prod/cloud-servers")
+        self.assertEqual(second.events[1].data["first"], True)
+        self.assertEqual(second.events[1].data["org"], 7)
+        # Rows that stay in the window, or leave it, fire nothing more.
+        self.say({"cloud-servers": [self.row("c", "2026-12-01T12:00:00Z")]})
+        self.assertEqual(source.poll(parts, second.state).events, [])
+        with open(self.seen_input + ".args") as f:
+            self.assertEqual(f.read().split(), ["--app", "betterstack", "--json", "-"])
+        with open(self.seen_input) as f:
+            self.assertIn("Payment::CloudPurchase", f.read())
+
+    def test_query_error_and_console_failure(self):
+        source, parts = parse("prod/cloud-servers")
+        self.say({"cloud-servers": {"error": "NameError: boom"}})
+        self.assertRaisesRegex(SourceError, "boom", source.poll, parts, None)
+        self.say({"cloud-servers": [{"summary": "no key"}]})
+        self.assertRaisesRegex(SourceError, "key and summary", source.poll, parts, None)
+        with mock.patch.dict(os.environ, {"FAKE_EXIT": "3"}):
+            self.assertRaisesRegex(SourceError, "renew", source.poll, parts, None)
+
+    def test_script_wraps_each_query_and_passes_the_console_rules(self):
+        text = self.prod.script(["cloud-servers"])
+        self.assertIn('__events["cloud-servers"] = begin', text)
+        # prod-console refuses backticks (a shell command) and service names, comments included.
+        self.assertNotIn("`", text)
+        self.assertNotRegex(text.lower(), r"clickhouse|redis|sidekiq|stripe")

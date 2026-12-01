@@ -7,6 +7,7 @@ from .docs import Docs
 from .github import GitHub
 from .hf import HF
 from .linear import Linear
+from .prod import Prod
 from .slack import Slack
 
 SOURCES: dict[str, Source] = {}
@@ -19,7 +20,7 @@ def register(source: Source) -> None:
         ALIASES[alias] = source.type
 
 
-for _s in (GitHub(), Linear(), HF(), Slack(), Docs(), AgentMail()):
+for _s in (GitHub(), Linear(), HF(), Slack(), Docs(), AgentMail(), Prod()):
     register(_s)
 
 

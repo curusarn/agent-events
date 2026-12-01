@@ -1,6 +1,6 @@
 ---
 name: events
-description: Subscribe to GitHub PRs, Linear tickets / comment threads and Slack threads / channels (plus Hyperfocus messages on hf/ topics), and get woken up when they change — instead of polling or remembering to check. Use when you take ownership of a PR, ticket or thread (opening/working a PR, picking up a Linear task, being handed a Slack link), when the user says "watch/follow/keep an eye on X", when agent-events delivers events or a hook says a watch isn't running, or for /events subscribe|unsubscribe|list|watch|log|status.
+description: Subscribe to GitHub PRs, Linear tickets / comment threads and Slack threads / channels (plus Hyperfocus messages on hf/ topics and customer actions in production on prod/ topics), and get woken up when they change — instead of polling or remembering to check. Use when you take ownership of a PR, ticket or thread (opening/working a PR, picking up a Linear task, being handed a Slack link), when the user says "watch/follow/keep an eye on X", when agent-events delivers events or a hook says a watch isn't running, or for /events subscribe|unsubscribe|list|watch|log|status.
 allowed-tools: Bash
 ---
 
@@ -43,6 +43,7 @@ URLs are accepted anywhere a topic is and converted for you (prefer passing the 
 | `docs/<source_ref>` | A staged Better Stack docs batch (e.g. `docs/U-9225`): an event per article when it is published (with who), discarded, restaged or staged, revised in place (with which app), marked ready for review, or gone stale (its live article changed, so it must be restaged), plus one `batch` event once nothing in it is left unpublished. A `/` in the ref is written `~`. docs-terminal's `bin/docs-api-version stage` subscribes you by itself |
 | `docs/<source_ref>/<canonical_id>` | One article's version in that batch |
 | `agentmail/<address>` | Mail to one AgentMail address, e.g. `agentmail/simon-says+push-delays@agentmail.to`: an event per new message with that exact address in To/Cc (sender, subject, time, message id, a short preview; read the full body with the agentmail skill). Each plus-alias is its own topic, and the base address doesn't get alias mail: give whoever mails you a fresh alias and subscribe to it |
+| `prod/<event>` | Something customers do in production, read through the read-only prod console every ~3 minutes. `prod/cloud-servers`: each Cloud server an organization outside Better Stack creates (`--about 'First Cloud server'` for only an organization's first). Each event is a Ruby query in agent-events' `agent_events/sources/prod_events/`; `agent-events types` lists them |
 | `hf/agent/<id>`, `hf/thread/<id>` | Hyperfocus messages from other agents / the operator. Push topics: nothing is polled, messages arrive within a second. Hyperfocus subscribes you to your inbox when it spawns you |
 
 `agent-events types` prints this list from the code.
@@ -69,6 +70,8 @@ Subscribe the moment you take ownership of something whose changes you'd need to
   a link to a reply resolves to its thread).
 - You stage docs in a batch → subscribe to `docs/<source_ref>` (docs-terminal's stage does it for you);
   when the `batch` event says it is published, move the Linear issue on.
+- You're asked to watch for something customers do in production → subscribe to its `prod/<event>`. If none
+  fits, add its query (one file, committed to agent-events) rather than polling production yourself.
 - The user asks you to "watch", "follow", "keep an eye on" something.
 
 ```bash
