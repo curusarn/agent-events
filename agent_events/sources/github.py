@@ -13,7 +13,8 @@ import os
 import re
 import subprocess
 
-from .base import EventList, PollResult, Source, SourceError, TopicError, list_changes, text_diff
+from . import base
+from .base import EventList, PollResult, Source, SourceDown, SourceError, TopicError, list_changes, text_diff
 
 QUERY = """
 query($owner: String!, $repo: String!, $number: Int!) {
@@ -92,14 +93,29 @@ APP_NAMES = {"linear-code": "Linear"}
 URL_RE = re.compile(r"^https?://(?:www\.)?github\.com/([^/]+)/([^/]+)/pull/(\d+)", re.I)
 
 
-def graphql(query: str, **variables) -> dict:
-    cmd = [os.environ.get("AGENT_EVENTS_GH", "gh"), "api", "graphql", "-f", f"query={query}"]
-    for name, value in variables.items():
-        cmd += ["-F" if isinstance(value, int) else "-f", f"{name}={value}"]
+# What gh prints when GitHub gave no answer, as opposed to an error GitHub answered with.
+NO_ANSWER_RE = re.compile(r"error connecting to|dial tcp|read tcp|write tcp|timeout|unexpected EOF|connection reset", re.I)
+
+
+def gh(*args: str) -> subprocess.CompletedProcess:
+    """Run `gh api`. gh sets no deadline of its own: with packets dropped it waits for minutes."""
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
+        out = subprocess.run([os.environ.get("AGENT_EVENTS_GH", "gh"), "api", *args], capture_output=True, text=True,
+                             timeout=base.REQUEST_TIMEOUT)
+    except subprocess.TimeoutExpired:  # its text is the whole command, query included
+        raise SourceDown(f"gh api failed: no answer in {base.REQUEST_TIMEOUT:g} s") from None
+    except OSError as e:
         raise SourceError(f"gh api failed: {e}") from e
+    if out.returncode != 0 and not out.stdout.strip() and NO_ANSWER_RE.search(out.stderr):
+        raise SourceDown(f"gh api failed: {out.stderr.strip()[:500]}")
+    return out
+
+
+def graphql(query: str, **variables) -> dict:
+    args = ["graphql", "-f", f"query={query}"]
+    for name, value in variables.items():
+        args += ["-F" if isinstance(value, int) else "-f", f"{name}={value}"]
+    out = gh(*args)
     try:
         data = json.loads(out.stdout)
     except ValueError:
@@ -113,12 +129,7 @@ def graphql(query: str, **variables) -> dict:
 
 def app_slug(owner: str, repo: str, comment_id: str) -> str:
     """The slug of the GitHub App a PR (issue) comment was posted through, "" if none or unknown."""
-    cmd = [os.environ.get("AGENT_EVENTS_GH", "gh"), "api", f"repos/{owner}/{repo}/issues/comments/{comment_id}",
-           "--jq", ".performed_via_github_app.slug // \"\""]
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
+    out = gh(f"repos/{owner}/{repo}/issues/comments/{comment_id}", "--jq", ".performed_via_github_app.slug // \"\"")
     return out.stdout.strip() if out.returncode == 0 else ""
 
 

@@ -11,8 +11,11 @@ from __future__ import annotations
 import datetime
 import difflib
 import hashlib
+import http.client
 import re
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,6 +26,40 @@ class TopicError(ValueError):
 
 class SourceError(RuntimeError):
     """Polling failed (network, auth, API error)."""
+
+
+class SourceDown(SourceError):
+    """The service gave no answer (no network, a timeout). Its other polls would wait just as long
+    for nothing, so the daemon pauses the whole source for a moment (daemon.DOWN_PAUSE)."""
+
+
+# Seconds one request may take from start to end. A healthy one takes about a second.
+REQUEST_TIMEOUT = 30.0
+
+
+def fetch(req: urllib.request.Request) -> tuple:
+    """Send the request: (body, headers). Raises HTTPError for an HTTP error status, SourceDown when
+    there is no full answer within REQUEST_TIMEOUT. (urlopen's own timeout starts again with every
+    piece received, so a connection that trickles could hold a poll worker for as long as it likes.)"""
+    timeout = REQUEST_TIMEOUT
+    deadline = time.monotonic() + timeout
+    body = []
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            while True:
+                piece = resp.read1(1 << 16)
+                if not piece:
+                    break
+                body.append(piece)
+                if time.monotonic() > deadline:
+                    raise SourceDown(f"no full answer in {timeout:g} s")
+            if resp.length:  # read1 doesn't complain when the connection ends early
+                raise SourceDown(f"the connection ended {resp.length} bytes early")
+            return b"".join(body), resp.headers
+    except urllib.error.HTTPError:
+        raise
+    except (OSError, http.client.HTTPException) as e:  # URLError and timeouts are OSErrors
+        raise SourceDown(str(e) or type(e).__name__) from None
 
 
 @dataclass

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .agentmail import AgentMail
-from .base import Event, PollResult, Source, SourceError, TopicError
+from .base import Event, PollResult, Source, SourceDown, SourceError, TopicError
 from .docs import Docs
 from .github import GitHub
 from .hf import HF
@@ -61,5 +61,5 @@ def matches(subscription: str, topic: str) -> bool:
     return topic == subscription or topic.startswith(subscription + "/")
 
 
-__all__ = ["Event", "PollResult", "Source", "SourceError", "TopicError", "SOURCES", "register", "parse",
+__all__ = ["Event", "PollResult", "Source", "SourceDown", "SourceError", "TopicError", "SOURCES", "register", "parse",
            "poll_key", "matches", "is_push"]

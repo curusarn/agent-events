@@ -17,7 +17,7 @@ import urllib.request
 from email.utils import getaddresses
 
 from .. import config
-from .base import EventList, PollResult, Source, SourceError, TopicError, first_line, timestamp
+from .base import EventList, PollResult, Source, SourceDown, SourceError, TopicError, fetch, first_line, timestamp
 
 OP_REF_ENV = "AGENT_EVENTS_AGENTMAIL_OP_REF"
 # No default: set AGENTMAIL_API_KEY, or AGENT_EVENTS_AGENTMAIL_OP_REF=op://... in ~/.agent-events/env.
@@ -52,14 +52,15 @@ def fetch_messages(inbox: str) -> list:
         f"{base_url()}/inboxes/{urllib.parse.quote(inbox, safe='')}/messages?limit={PAGE}",
         headers={"Authorization": f"Bearer {api_key()}", "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.load(resp)
+        data = json.loads(fetch(req)[0])
     except urllib.error.HTTPError as e:
         if e.code == 404:
             raise TopicError(f"no AgentMail inbox {inbox}") from None
         # The key is not re-read here: a rejected key would be read again on every poll.
         raise SourceError(f"AgentMail API HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except SourceDown as e:
+        raise SourceDown(f"AgentMail API request failed: {e}") from None
+    except ValueError as e:
         raise SourceError(f"AgentMail API request failed: {e}") from None
     if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
         raise SourceError(f"AgentMail API: unexpected response {str(data)[:300]}")

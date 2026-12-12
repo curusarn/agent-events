@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import config
 from .locks import TimedRLock
-from .sources import SOURCES, Event, SourceError, TopicError, is_push, matches, parse, poll_key
+from .sources import SOURCES, Event, SourceDown, SourceError, TopicError, is_push, matches, parse, poll_key
 from .store import Store, is_urgent, wakes_agent
 
 # Events about the source itself, not about the thing watched.
@@ -48,6 +48,10 @@ NUDGE_EVERY = config._float_env("AGENT_EVENTS_NUDGE_EVERY", 3600)
 STALL = config._float_env("AGENT_EVENTS_STALL", 180)  # the poller loop made no round for this long
 POLL_STALL = config._float_env("AGENT_EVENTS_POLL_STALL", 900)  # one poll has been running this long
 WATCHDOG_EVERY = config._float_env("AGENT_EVENTS_WATCHDOG_EVERY", 30)
+# After a request that got no answer, its source rests this long: with the network dropping packets every
+# poll waits out its deadline, and hundreds of them kept all the poll workers busy for over an hour
+# (2026-12-11), other sources' polls included.
+DOWN_PAUSE = config._float_env("AGENT_EVENTS_DOWN_PAUSE", 20)
 KEY_WAIT = config._float_env("AGENT_EVENTS_KEY_WAIT", 60)  # a poll waits this long for one of the same key
 ALERT_EVERY = 3600.0  # at most one post to the orchestrator an hour, however often polling stalls
 
@@ -94,13 +98,16 @@ class Daemon:
         # while the machine sleeps, as socket timeouts do): on the wall clock, a poll in flight when
         # the Mac's lid closed looked hung for the whole sleep, and woke the watchdog on every wake
         # (4 false "polling stopped" alerts in 24 h, 2026-11-23/24).
-        self.inflight: dict[str, float] = {}  # poll key -> when (awake time) its poll was handed to a worker
+        # Poll key -> when (awake time) its poll started, None while it waits for a worker. A poll that
+        # only waits isn't hung, however long the queue (2026-12-11: 68 false alarms in 24 h).
+        self.inflight: dict[str, float | None] = {}
         self.inflight_lock = TimedRLock()
         self.stop = threading.Event()
         self.started = time.time()
         self.version = config.LOADED_VERSION
         self.last_active: set[str] = set()  # poll keys found active by the last poller pass
         self.holds_logged: dict[str, float] = {}  # source -> the hold last logged
+        self.down_until: dict[str, float] = {}  # source -> until when it rests after giving no answer
         self.poller_gen = 0  # the poller thread whose generation this is runs; an older one quits
         self.poller_beat = time.monotonic()  # when (awake time) the poller loop last went round
         self.stalls: list[float] = []  # when the watchdog found polling stopped
@@ -144,6 +151,11 @@ class Daemon:
                 results = source.poll_batch(parts, states) if len(keys) > 1 else [source.poll(parts[0], states[0])]
             except Exception as e:
                 results = [e] * len(keys)
+            down = next((r for r in results if isinstance(r, SourceDown)), None)
+            if down:
+                if not self.is_down(source.type):
+                    log(f"{source.type}: no answer, next polls in {duration(DOWN_PAUSE)}: {down}")
+                self.down_until[source.type] = time.time() + DOWN_PAUSE
             interval = self.interval(source)
             failures = []
             for key, target, state, result in zip(keys, targets, states, results):
@@ -165,7 +177,10 @@ class Daemon:
         events = []
         if state is not None and fails == ERROR_REPORT_AFTER:
             events.append(Event(key, "error", f"polling is failing: {msg}", dedupe=f"error@{time.time()}"))
-        self.store.save_error(key, msg, fails, time.time() + min(interval * 2 ** min(fails, 6), 900), events)
+        # No answer says nothing about this key: it polls at its usual pace once its source is back. (Not
+        # sooner, so that a key that times out every time can't keep its source resting.)
+        wait = interval if isinstance(e, SourceDown) else min(interval * 2 ** min(fails, 6), 900)
+        self.store.save_error(key, msg, fails, time.time() + wait, events)
         if events:
             self.notify()
 
@@ -177,6 +192,9 @@ class Daemon:
             self.notify()
         if events:
             log(f"{key}: {len(events)} event(s)")
+
+    def is_down(self, source_type: str) -> bool:
+        return time.time() < self.down_until.get(source_type, 0)
 
     def interval(self, source) -> float:
         """Poll interval for one key of this source, stretched so that all active keys of the
@@ -214,16 +232,29 @@ class Daemon:
 
     def _poll_bg(self, keys: list[str]) -> None:
         try:
-            if self.stop.is_set():
+            # Its source gave no answer while this poll waited for a worker: it stays due.
+            if self.stop.is_set() or self.is_down(keys[0].split("/", 1)[0]):
                 return
+            with self.inflight_lock:
+                self.inflight.update(dict.fromkeys(keys, time.monotonic()))
             for key, e in self.poll_many(keys):
                 log(f"poll {key} failed: {e}")
         except Exception:
             log(f"poll {keys} crashed:\n{traceback.format_exc()}")
-        finally:
+
+    def _submit(self, pool: ThreadPoolExecutor, keys: list[str]) -> None:
+        """Hand a poll to a worker. Its keys are free to poll again when it ends, also when it never
+        ran because its poller was replaced (that skips _poll_bg, not the future's callback)."""
+        def release(_=None):
             with self.inflight_lock:
                 for k in keys:
                     self.inflight.pop(k, None)
+        try:
+            future = pool.submit(self._poll_bg, keys)
+        except Exception:
+            release()
+            raise
+        future.add_done_callback(release)
 
     def due_batches(self, now: float) -> list[list[str]]:
         """Groups of active keys to poll now, one request each. A source that polls several keys in
@@ -233,6 +264,8 @@ class Daemon:
         by_source: dict[str, list[str]] = defaultdict(list)
         for key in sorted(self.last_active):
             source = SOURCES.get(key.split("/", 1)[0])
+            if source and self.is_down(source.type):
+                continue
             if source and source.hold_until <= now:
                 by_source[source.type].append(key)
             elif source and self.holds_logged.get(source.type) != source.hold_until:
@@ -252,7 +285,7 @@ class Daemon:
                     due = sorted(set(due) | set(healthy))
                 for i in range(0, len(due), size):
                     batches.append(due[i:i + size])
-                    self.inflight.update(dict.fromkeys(due[i:i + size], time.monotonic()))
+                    self.inflight.update(dict.fromkeys(due[i:i + size]))
         return batches
 
     def start_poller(self) -> None:
@@ -277,7 +310,7 @@ class Daemon:
                     self.maintenance()
                 self.last_active = self.active_keys()
                 for batch in self.due_batches(now):
-                    pool.submit(self._poll_bg, batch)
+                    self._submit(pool, batch)
             except Exception:
                 log(f"poller loop error:\n{traceback.format_exc()}")
             self.stop.wait(1)
@@ -303,7 +336,7 @@ class Daemon:
         stuck = []
         if self.inflight_lock.acquire(timeout=10):  # the watchdog itself must never hang on a lock
             try:
-                stuck = sorted(k for k, t in self.inflight.items() if awake - t > POLL_STALL)
+                stuck = sorted(k for k, t in self.inflight.items() if t and awake - t > POLL_STALL)
                 for k in stuck:
                     self.inflight.pop(k, None)  # due again; the new poller's polls of it wait KEY_WAIT at most
             finally:

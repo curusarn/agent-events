@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 
 from .. import config
-from .base import EventList, PollResult, Source, SourceError, TopicError, first_line, list_changes, short_hash, text_diff
+from .base import EventList, PollResult, Source, SourceDown, SourceError, TopicError, fetch, first_line, list_changes, short_hash, text_diff
 
 API = "https://api.linear.app/graphql"
 OP_REF_ENV = "AGENT_EVENTS_LINEAR_OP_REF"
@@ -99,9 +99,9 @@ def request(query: str, variables: dict) -> tuple[dict | None, list]:
     CALLS.append(now)
     del CALLS[:sum(1 for t in CALLS if t < now - 3600)]
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            _note_budget(resp.headers)
-            data = json.load(resp)
+        body, headers = fetch(req)
+        _note_budget(headers)
+        data = json.loads(body)
     except urllib.error.HTTPError as e:
         _note_budget(e.headers)
         body = e.read().decode(errors="replace")[:400]
@@ -110,7 +110,9 @@ def request(query: str, variables: dict) -> tuple[dict | None, list]:
         if e.code == 429 or "RATELIMITED" in body:
             _hold("Linear answered 429 (rate limited)")
         raise SourceError(f"Linear API HTTP {e.code}: {body}") from None
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except SourceDown as e:
+        raise SourceDown(f"Linear API request failed: {e}") from None
+    except ValueError as e:
         raise SourceError(f"Linear API request failed: {e}") from None
     errors = data.get("errors") or []
     if any((e.get("extensions") or {}).get("code") == "RATELIMITED" for e in errors):

@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 
 from .. import config
-from .base import EventList, PollResult, Source, SourceError, TopicError, first_line, short_hash
+from .base import EventList, PollResult, Source, SourceDown, SourceError, TopicError, fetch, first_line, short_hash
 
 API = "https://slack.com/api/"
 OP_REF_ENV = "AGENT_EVENTS_SLACK_OP_REF"
@@ -38,7 +38,8 @@ _failed: dict[str, float] = {}
 
 
 def _lookup(cache: dict[str, str], key: str, fetch) -> str:
-    """cache[key], else fetch() (cached); on SourceError the key itself, retried later."""
+    """cache[key], else fetch() (cached); on SourceError the key itself, retried later. No answer at
+    all fails the poll instead: a message with ten unknown names would wait for ten timeouts."""
     if key in cache:
         return cache[key]
     if time.time() < _failed.get(key, 0):
@@ -47,6 +48,8 @@ def _lookup(cache: dict[str, str], key: str, fetch) -> str:
         cache[key] = fetch()
         _failed.pop(key, None)
         return cache[key]
+    except SourceDown:
+        raise
     except SourceError:
         _failed[key] = time.time() + RETRY_FAILED
         return key
@@ -64,11 +67,12 @@ def call(method: str, **params) -> dict:
     url = API + method + "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token()}"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.load(resp)
+        data = json.loads(fetch(req)[0])
     except urllib.error.HTTPError as e:
         raise SourceError(f"Slack {method} HTTP {e.code}" + (" (rate limited)" if e.code == 429 else "")) from None
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except SourceDown as e:
+        raise SourceDown(f"Slack {method} failed: {e}") from None
+    except ValueError as e:
         raise SourceError(f"Slack {method} failed: {e}") from None
     if not data.get("ok"):
         if data.get("error") in ("invalid_auth", "token_revoked", "not_authed"):

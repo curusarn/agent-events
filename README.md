@@ -150,8 +150,13 @@ minutes (`AGENT_EVENTS_SECRET_RETRY`), since it may ask for Touch ID each time.
   running older code.
 - A source that fails 3 polls in a row sends its subscribers an `error` event, then a `recovered`
   event when polling works again. Retries back off exponentially, up to 15 minutes.
+- A request takes at most 30 s from start to end. One that gets no answer (no network, a timeout) rests
+  its whole source for 20 s (`AGENT_EVENTS_DOWN_PAUSE`): polls waiting for a worker stay due instead of
+  each waiting out its own 30 s, other sources keep polling, and the polls that failed retry at their
+  usual pace instead of backing off.
 - A watchdog checks every 30 s that polling still runs: the poller loop must go round within 3
-  minutes (`AGENT_EVENTS_STALL`) and no poll may run past 15 (`AGENT_EVENTS_POLL_STALL`). If one does,
+  minutes (`AGENT_EVENTS_STALL`) and no poll may run past 15 (`AGENT_EVENTS_POLL_STALL`; time spent
+  waiting for a worker doesn't count). If one does,
   it logs every thread's Python stack, starts a new poller thread in the same process (a restarted
   daemon would read its tokens again, which 1Password refuses while the operator is away), and posts
   to the orchestrator with `hf post --to orchestrator` as the job `agent-events`, at most once an hour

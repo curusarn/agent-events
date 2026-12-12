@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 
 from .. import config
-from .base import EventList, PollResult, Source, SourceError, TopicError
+from .base import EventList, PollResult, Source, SourceDown, SourceError, TopicError, fetch
 
 OP_REF_ENV = "AGENT_EVENTS_DOCS_OP_REF"
 # No default: set DOCS_ADMIN_API_KEY, or AGENT_EVENTS_DOCS_OP_REF=op://... in ~/.agent-events/env.
@@ -68,15 +68,16 @@ def get_json(path: str) -> dict:
     req = urllib.request.Request(f"{base_url()}/api/internal/docs-admin{path}", headers={
         "Authorization": f"Bearer {api_key()}", "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.load(resp)
+        data = json.loads(fetch(req)[0])
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return {}
         if e.code in (401, 403):
             config.forget_secret(OP_REF_ENV, DEFAULT_OP_REF)
         raise SourceError(f"docs admin API HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except SourceDown as e:
+        raise SourceDown(f"docs admin API request failed: {e}") from None
+    except ValueError as e:
         raise SourceError(f"docs admin API request failed: {e}") from None
     return data if isinstance(data, dict) else {}
 
