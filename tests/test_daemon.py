@@ -232,6 +232,15 @@ class WatchTests(DaemonTest):
         self.daemon.store.ack("ag", self.daemon.store.q("SELECT MAX(id) FROM events")[0][0])
         self.assertEqual(self.req(op="wakes")["agents"], {})  # handed over: it doesn't wake again
 
+    def test_wakes_reads_the_flagged_events_first(self):
+        """The wakes query starts from the events, not from every agent: in the other order it read
+        each agent's events after its cursor, 12.4 s for 632 agents on hyperfocus-1, with the store
+        lock held."""
+        from agent_events.store import WAKES_SQL
+        plan = [r[3] for r in self.daemon.store.q("EXPLAIN QUERY PLAN " + WAKES_SQL, (0, time.time()))]
+        self.assertTrue(plan[0].startswith("SCAN e"), plan)
+        self.assertEqual([p.split()[1] for p in plan[:3]], ["e", "s", "a"], plan)
+
     def test_unread_skips_news_older_than_what_the_agent_already_got(self):
         from agent_events.sources import Event
         self.req(op="subscribe", agent="ag", topic="fake/a")

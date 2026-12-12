@@ -63,6 +63,18 @@ CREATE INDEX IF NOT EXISTS wakes_agent ON wakes(agent_id, at);
 MATCH = "(e.topic = s.topic OR substr(e.topic, 1, length(s.topic) + 1) = s.topic || '/')"
 
 
+# Store.wakes. CROSS JOIN fixes the join order, starting from the few flagged events: with agents
+# joined plainly, hyperfocus-1's SQLite (3.46) started from every agent and read each one's events
+# after its cursor, 12.4 s while the store lock was held, once a minute (the host's stopped-agent
+# check); the Mac's SQLite (3.54) already chose this order, 0.05 s (2026-12-12).
+WAKES_SQL = (f"SELECT s.agent_id AS agent, e.id AS id, e.data AS data FROM events e "
+             f"CROSS JOIN subscriptions s CROSS JOIN agents a "
+             f"LEFT JOIN events c ON c.id = a.cursor "
+             f"WHERE e.data LIKE '%wakes_stopped_at%' AND a.id = s.agent_id AND {MATCH} "
+             f"AND e.id > s.since AND e.id > a.cursor "
+             f"AND COALESCE(s.filter, '') = '' AND e.created_at >= MAX(?, COALESCE(c.created_at, 0)) "
+             f"AND COALESCE(e.seen_at, e.created_at) + COALESCE(s.wait, 0) <= ?")  # a wait holds it back
+
 def is_quiet(event: dict) -> bool:
     """An FYI event (published with "quiet"): it never wakes the agent. It is handed over with
     the next events that do, or at the start of the agent's next turn."""
@@ -411,13 +423,7 @@ class Store:
         after `since`. Like `unread`, not counting news older than what the agent already got. A
         filtered subscription doesn't count: it asked for less than everything on its topic. Nor does
         one whose wait hasn't passed since the comment arrived."""
-        rows = self.q(f"SELECT s.agent_id AS agent, e.id AS id, e.data AS data FROM events e "
-                      f"CROSS JOIN subscriptions s JOIN agents a ON a.id = s.agent_id "
-                      f"LEFT JOIN events c ON c.id = a.cursor "
-                      f"WHERE e.data LIKE '%wakes_stopped_at%' AND {MATCH} AND e.id > s.since AND e.id > a.cursor "
-                      f"AND COALESCE(s.filter, '') = '' AND e.created_at >= MAX(?, COALESCE(c.created_at, 0)) "
-                      f"AND COALESCE(e.seen_at, e.created_at) + COALESCE(s.wait, 0) <= ?",  # a wait holds it back
-                      (since, time.time()))
+        rows = self.q(WAKES_SQL, (since, time.time()))
         found = {(r["agent"], r["id"]) for r in rows if json.loads(r["data"]).get("wakes_stopped_at", 0) >= seen_after}
         return dict(Counter(agent for agent, _ in found))
 
